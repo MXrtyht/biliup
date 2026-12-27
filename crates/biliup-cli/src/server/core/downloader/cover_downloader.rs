@@ -7,7 +7,9 @@ use reqwest::header::HeaderMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tracing::{error, info, instrument};
+use std::time::Duration;
+use tokio::sync::watch;
+use tracing::{error, info, instrument, warn};
 use url::Url;
 
 const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
@@ -16,6 +18,65 @@ const MAX_COVER_PIXELS: u64 = 33_554_432;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
 static COVER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Each recording owns its download. Cloned contexts see the same result, even
+/// when the downloader finishes before the first segment reaches the uploader.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionCover(Option<watch::Receiver<Option<PathBuf>>>);
+
+impl SessionCover {
+    pub(crate) fn start(session_id: i64, url: String, client: reqwest::Client) -> Self {
+        // A filename template can be constant or shared by several rooms. Never
+        // use it as an identity or reuse a file belonging to an earlier run.
+        let name = format!("live-{session_id}-{:016x}", rand::random::<u64>());
+        let (tx, rx) = watch::channel(None);
+        tokio::spawn(async move {
+            let path = download_cover_with(&url, true, &name, client).await;
+            let _ = tx.send(path);
+        });
+        Self(Some(rx))
+    }
+
+    /// Resolve only at submission time. An explicit template cover always wins.
+    pub(crate) async fn apply(&self, cover: &mut String) -> Option<PathBuf> {
+        if !cover.trim().is_empty() {
+            return None;
+        }
+        cover.clear();
+        let mut rx = self.0.clone()?;
+        let wait = rx.wait_for(Option::is_some);
+        let path = match tokio::time::timeout(Duration::from_secs(10), wait).await {
+            Ok(Ok(ready)) => (*ready).clone()?,
+            Ok(Err(_)) => return None,
+            Err(_) => {
+                warn!("等待直播封面超时，本次投稿改用 B 站默认封面");
+                return None;
+            }
+        };
+        *cover = path.to_string_lossy().into_owned();
+        info!(path = %path.display(), "投稿选用本场直播封面");
+        Some(path)
+    }
+}
+
+/// This token can only be constructed for an auto-downloaded cover. A failed
+/// submission leaves the file on disk. Custom template files are never removed.
+pub(crate) struct SubmittedCover(Option<PathBuf>);
+
+impl SubmittedCover {
+    pub(crate) fn uploaded(path: Option<PathBuf>, url: &str) -> Self {
+        Self(path.filter(|_| !url.is_empty()))
+    }
+
+    pub(crate) async fn cleanup(self) {
+        if let Some(path) = self.0
+            && let Err(e) = tokio::fs::remove_file(&path).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(%e, path = %path.display(), "清理已投稿的直播封面失败");
+        }
+    }
+}
 
 /// 支持的图片格式
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,6 +371,74 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn session_covers_follow_their_recording_even_when_downloads_finish_in_reverse() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("第一场 10时.jpg");
+        let two = dir.path().join("第二场 10时.png");
+        std::fs::write(&one, b"one").unwrap();
+        std::fs::write(&two, b"two").unwrap();
+        let (a, a_rx) = watch::channel(None);
+        let (b, b_rx) = watch::channel(None);
+        let first = SessionCover(Some(a_rx));
+        let second = SessionCover(Some(b_rx));
+        b.send(Some(two.clone())).unwrap();
+        drop(b);
+        let mut late = String::new();
+        let mut early = String::new();
+        let late_reader = second.clone();
+        let (one_path, two_path, _) = tokio::join!(
+            first.apply(&mut early),
+            late_reader.apply(&mut late),
+            async { a.send(Some(one.clone())).unwrap() }
+        );
+        assert_eq!(early, one.to_string_lossy());
+        assert_eq!(late, two.to_string_lossy());
+        assert_eq!(one_path.as_ref(), Some(&one));
+        assert_eq!(two_path.as_ref(), Some(&two));
+        let accepted = SubmittedCover::uploaded(one_path, "https://example.org/one.jpg");
+        let rejected = SubmittedCover::uploaded(two_path, "");
+        assert!(one.is_file(), "cover upload alone is not a successful submission");
+        accepted.cleanup().await;
+        rejected.cleanup().await;
+        assert!(!one.exists());
+        assert!(two.is_file());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_cover_wins_without_waiting_and_is_never_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = dir.path().join("manual.jpg");
+        std::fs::write(&manual, b"manual").unwrap();
+        let (_pending, rx) = watch::channel(None);
+        let mut cover = manual.to_string_lossy().into_owned();
+        let start = tokio::time::Instant::now();
+        let auto = SessionCover(Some(rx)).apply(&mut cover).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(auto.is_none());
+        assert_eq!(cover, manual.to_string_lossy());
+        SubmittedCover::uploaded(auto, "https://example.org/manual.jpg")
+            .cleanup()
+            .await;
+        assert!(manual.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_failed_and_slow_covers_leave_the_default_cover() {
+        let mut cover = String::new();
+        assert!(SessionCover::default().apply(&mut cover).await.is_none());
+        let (tx, rx) = watch::channel(None);
+        tx.send(None).unwrap();
+        drop(tx);
+        let start = tokio::time::Instant::now();
+        assert!(SessionCover(Some(rx)).apply(&mut cover).await.is_none());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let (_pending, rx) = watch::channel(None);
+        assert!(SessionCover(Some(rx)).apply(&mut cover).await.is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert!(cover.is_empty());
+    }
 
     async fn serve_once(
         content_type: &'static str,

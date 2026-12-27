@@ -5,6 +5,7 @@ use crate::server::common::upload_observation::{
 use crate::server::common::util::Recorder;
 use crate::server::config::{Config, TemplateCredit};
 use crate::server::core::downloader::SegmentInfo;
+use crate::server::core::downloader::cover_downloader::{SessionCover, SubmittedCover};
 use crate::server::core::slots::Slots;
 use crate::server::errors::{AppError, AppResult};
 use crate::server::infrastructure::context::{Context, Stage, WorkerStatus};
@@ -162,19 +163,21 @@ where
         let mut recorder = ctx.recorder(ctx.streamer_info().clone()).clone();
         recorder.filename_prefix = upload_config.title.clone();
 
-        let studio = build_studio(
+        let (studio, cover) = build_live_studio(
             upload_config,
             &upload_context.bilibili,
             uploaded_videos.videos,
             &recorder,
+            &ctx.live_cover,
         )
-        .await?;
+        .await;
         let submit_api = ctx.config().submit_api.clone();
         if let Some(task) = TaskObservation::current() {
             task.title(&studio.title);
         }
         let receipt =
             submit_to_bilibili(&upload_context.bilibili, &studio, submit_api.as_deref()).await?;
+        cover.cleanup().await;
         if let Some(data) = receipt.data {
             let archive = data
                 .get("bvid")
@@ -1182,7 +1185,26 @@ pub(crate) async fn build_studio(
     videos: Vec<Video>,
     recorder: &Recorder,
 ) -> AppResult<Studio> {
+    let (studio, _) = build_live_studio(
+        upload_config,
+        bilibili,
+        videos,
+        recorder,
+        &SessionCover::default(),
+    )
+    .await;
+    Ok(studio)
+}
+
+pub(crate) async fn build_live_studio(
+    upload_config: &UploadStreamer,
+    bilibili: &BiliBili,
+    videos: Vec<Video>,
+    recorder: &Recorder,
+    live_cover: &SessionCover,
+) -> (Studio, SubmittedCover) {
     let mut studio = studio_from_template(upload_config, videos, recorder);
+    let auto_path = live_cover.apply(&mut studio.cover).await;
     // 处理封面上传。
     //
     // 这里必须“读不到就退化成不带封面”，不能把本地路径原样交给投稿接口：
@@ -1214,7 +1236,8 @@ pub(crate) async fn build_studio(
         }
     }
 
-    Ok(studio)
+    let cover = SubmittedCover::uploaded(auto_path, &studio.cover);
+    (studio, cover)
 }
 
 /// 按上传模板拼出稿件；`cover` 还是本地路径，由调用方上传。

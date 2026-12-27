@@ -3,6 +3,7 @@ use crate::server::common::recording_policy::Rejection;
 use crate::server::common::upload_observation::UploadObservations;
 use crate::server::common::util::Recorder;
 use crate::server::config::Config;
+use crate::server::core::downloader::cover_downloader::SessionCover;
 use crate::server::core::downloader::DownloadConfig;
 use crate::server::core::live::streamer_info;
 use crate::server::core::slots::Slots;
@@ -22,6 +23,7 @@ use tracing::{error, info};
 #[derive(Debug, Clone)]
 pub struct Context {
     pub(crate) download_end: Arc<crate::server::common::downloaded::SessionEnd>,
+    pub(crate) live_cover: SessionCover,
     id: i64,
     /// 工作器实例
     worker: Arc<Worker>,
@@ -40,6 +42,7 @@ impl Context {
         streamer_info.id = id;
         Self {
             download_end: Arc::default(),
+            live_cover: SessionCover::default(),
             id,
             worker,
             stream,

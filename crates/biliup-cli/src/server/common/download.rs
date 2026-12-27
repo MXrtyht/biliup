@@ -1121,7 +1121,7 @@ fn room_downloader_runtime(ctx: &Context) -> DownloaderRuntime {
 /// 并持有到本函数返回，保证 `pool1_size` 是下载并发的唯一限制。
 pub async fn start_download_workflow(
     downloader: Arc<dyn LivePlugin + Send + Sync>,
-    ctx: Context,
+    mut ctx: Context,
     sender: Sender<UploaderMessage>,
     rooms_handle: Arc<Monitor>,
     monitor_changes: tokio::sync::watch::Receiver<()>,
@@ -1157,26 +1157,23 @@ pub async fn start_download_workflow(
         ctx.live_streamer().url.clone(),
     );
 
-    tokio::spawn({
-        let streamer_info = ctx.streamer_info();
-        let live_cover_url = streamer_info.live_cover_path.clone();
-        let format_filename = ctx.recorder(streamer_info.clone()).format_filename();
+    let live_cover_url = ctx.streamer_info().live_cover_path.clone();
+    if ctx.config().use_live_cover == Some(true) && !live_cover_url.is_empty() {
         let client = ctx.stateless_client().client.clone();
-        let enabled = ctx
-            .config()
-            .use_live_cover
-            .map(|u| u && !live_cover_url.is_empty())
-            .unwrap_or(false);
-        async move {
-            cover_downloader::download_cover_with(
-                &live_cover_url,
-                enabled,
-                &format_filename,
-                client,
-            )
-            .await
+        let auto = ctx.upload_config().as_ref().is_some_and(|config| {
+            !config.is_noop_uploader()
+                && config.cover_path.as_deref().unwrap_or_default().trim().is_empty()
+        });
+        if auto {
+            ctx.live_cover = cover_downloader::SessionCover::start(ctx.id(), live_cover_url, client);
+        } else {
+            // Keep the named local copy for record-only users and existing hooks.
+            let name = ctx.recorder(ctx.streamer_info().clone()).format_filename();
+            tokio::spawn(async move {
+                cover_downloader::download_cover_with(&live_cover_url, true, &name, client).await
+            });
         }
-    });
+    }
 
     process(&[], &ctx.live_streamer().preprocessor).await;
 

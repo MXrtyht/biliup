@@ -16,7 +16,7 @@ use super::agent::Standby;
 use super::primary::{Begin, Primary, Resume, Submit};
 use super::wire::SkipReason;
 use crate::server::common::upload::{
-    UploadContext, build_studio, edit_to_bilibili, execute_postprocessor,
+    UploadContext, build_live_studio, edit_to_bilibili, execute_postprocessor,
     initialize_upload_context, pipeline_upload_videos, submit_to_bilibili,
     upload_single_file_with_progress,
 };
@@ -787,11 +787,18 @@ impl Session {
         recorder.filename_prefix = upload_config.title.clone();
         match self {
             Session::Real(context) => {
-                let studio =
-                    build_studio(upload_config, &context.bilibili, videos, &recorder).await?;
+                let (studio, cover) = build_live_studio(
+                    upload_config,
+                    &context.bilibili,
+                    videos,
+                    &recorder,
+                    &ctx.live_cover,
+                )
+                .await;
                 let submit_api = ctx.config().submit_api.clone();
                 let ret =
                     submit_to_bilibili(&context.bilibili, &studio, submit_api.as_deref()).await?;
+                cover.cleanup().await;
                 Ok(archive_id(&ret))
             }
             #[cfg(test)]

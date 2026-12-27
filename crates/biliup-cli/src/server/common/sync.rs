@@ -1,11 +1,12 @@
 use crate::server::common::downloaded::HookFile;
 use crate::server::common::upload::{
-    UploadContext, aid_from_submit, build_studio, complete_byte_stream, edit_to_bilibili,
+    UploadContext, aid_from_submit, build_live_studio, complete_byte_stream, edit_to_bilibili,
     execute_postprocessor, initialize_upload_context, submit_to_bilibili, upload_byte_stream_parts,
     upload_single_file,
 };
 use crate::server::common::upload_observation::{FileObservation, TaskObservation};
 use crate::server::common::util::Recorder;
+use crate::server::core::downloader::cover_downloader::SessionCover;
 use crate::server::core::downloader::sync_downloader::{
     PumpResult, SyncDownloader, align_file_size,
 };
@@ -168,6 +169,7 @@ impl SyncUploadBackend for UploadContext {
 #[derive(Default)]
 pub(crate) struct SyncSession {
     studio: Option<Studio>,
+    live_cover: SessionCover,
     videos: Vec<Video>,
     files: Vec<Option<PathBuf>>,
     danmaku_files: Vec<Option<PathBuf>>,
@@ -238,6 +240,7 @@ pub(crate) async fn run_sync_pipeline(
     if upload_config.is_noop_uploader() {
         return Err(AppError::Custom("边录边传不支持 Noop 上传器".into()).into());
     }
+    session.lock().await.live_cover = ctx.live_cover.clone();
 
     let guard = crate::server::common::upload::observe_context(ctx, "sync", "sync", false);
     if let Some(guard) = &guard {
@@ -922,7 +925,8 @@ async fn commit_unconfirmed(
             state.confirmed_parts = videos_len;
             info!(parts = videos_len, aid, "边录边传追加分P成功");
         } else {
-            let mut studio = build_studio(upload_config, bilibili, videos, recorder).await?;
+            let (mut studio, cover) =
+                build_live_studio(upload_config, bilibili, videos, recorder, &state.live_cover).await;
             let ret = match submit_to_bilibili(bilibili, &studio, submit_api).await {
                 Ok(ret) => ret,
                 Err(error) => {
@@ -942,6 +946,7 @@ async fn commit_unconfirmed(
             studio.aid = Some(aid);
             state.confirmed_parts = videos_len;
             state.studio = Some(studio);
+            cover.cleanup().await;
             info!(aid, "边录边传首P投稿成功");
         }
 
