@@ -5,6 +5,7 @@ import useSWR from 'swr'
 import { Activity, ListOrdered, Hourglass, Clock3, TriangleAlert, History, CircleHelp, Radio, LayoutTemplate, Clapperboard, ExternalLink, FileVideo, ArrowRight, Route, Gauge, ChevronDown, Workflow, CircleCheck, CircleX, RotateCcw, Timer, Layers } from 'lucide-react'
 import { Tag } from '@douyinfe/semi-ui'
 import { recordingEditorHref } from '@/app/lib/workbench'
+import { localStatus, partStatus, type SegmentProgress } from '@/app/lib/segment-submission'
 import { formatSpan } from '@/app/lib/sessions'
 import {
   fetchUploadQueueTask, averageFileSpeed, formatUploadBytes, formatUploadSpeed, laneLabels, uploadPercent, uploadPhaseLabels, uploadPhaseLabel,
@@ -113,7 +114,7 @@ function FileDetailsButton({ task, expanded, controls, onToggle }: {
   return <button type="button" className={styles.detailToggle} onClick={onToggle} aria-expanded={expanded} aria-controls={controls} aria-label={accessible} title={action}>
     {result && !sharesResult && <span className={styles.taskResult} data-state={state}>{state !== 'partial' && hasCounts ? `任务${result}` : result}</span>}
     {!result && !hasCounts && '文件明细'}
-    {succeeded > 0 && <span className={styles.count} title="成功文件数"><CircleCheck size={13} aria-hidden="true" />{!mixed && (sharesResult ? '成功' : '文件成功')}<b>{succeeded}</b></span>}
+    {succeeded > 0 && <span className={styles.count} title="成功文件数"><CircleCheck size={13} aria-hidden="true" />{task.segment_progress ? '已上传' : !mixed && (sharesResult ? '成功' : '文件成功')}<b>{succeeded}</b></span>}
     {failed > 0 && <span className={`${styles.count} ${styles.failure}`} title="失败文件数"><CircleX size={13} aria-hidden="true" />{!mixed && (sharesResult ? '失败' : '文件失败')}<b>{failed}</b></span>}
     <ChevronDown className={styles.detailChevron} size={13} aria-hidden="true" />
   </button>
@@ -131,6 +132,9 @@ function PublicationLink({ bvid }: { bvid: string }) {
 }
 function StreamContext({ task }: { task: UploadQueueTask }) {
   return <>
+    {task.segment_progress && <span title={task.segment_progress.early_cleanup ? '分段确认后清理' : '整场结束后处理'}>
+      <Layers />已投稿 {task.segment_progress.confirmed} P
+    </span>}
     {task.streamer_name && <span title="直播间"><Radio /><span className={styles.srOnly}>直播间：</span>{task.streamer_name}</span>}
     {task.template_name && <span title="投稿模板"><LayoutTemplate /><span className={styles.srOnly}>模板：</span>{task.template_name}</span>}
   </>
@@ -188,6 +192,26 @@ function FileRows({ task, files }: { task: UploadQueueTask; files: UploadQueueFi
   </div>
 }
 
+function SegmentRows({ progress, files }: { progress: SegmentProgress; files: UploadQueueFile[] }) {
+  const transfers = new Map(files.map(file => [file.name, file]))
+  return <ol className={styles.parts} aria-label="分段投稿和本地文件">
+    {progress.parts.map((part, i) => {
+      const file = transfers.get(part.name)
+      const attention = ['unknown', 'failed'].includes(part.state) || part.local === 'missing'
+      return <li key={part.number ?? 'live-' + i}>
+        <b className={styles.fileNumber}>{part.number == null ? '—' : 'P' + part.number}</b>
+        <span className={styles.fileName}><FileVideo size={14} aria-hidden="true" />{part.name}</span>
+        <span data-state={attention ? 'alert' : part.state}>{partStatus(part)}</span>
+        <span className={styles.muted}>{localStatus(part)}</span>
+        {file && part.state === 'uploading'
+          ? <Bytes confirmed={file.bytes_confirmed} total={file.total_bytes} showBar />
+          : <span className={styles.muted}>{formatUploadBytes(part.bytes ?? file?.total_bytes)}</span>}
+        {file?.error && <span className={styles.fileNote}>{file.error}</span>}
+      </li>
+    })}
+  </ol>
+}
+
 function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; lane: QueueLane; expanded: boolean; onToggle: () => void }) {
   const detailsId = useId()
   const [pollMs, setPollMs] = useState(0)
@@ -202,6 +226,7 @@ function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; la
   const wantedPollMs = expandedTaskFilesPollInterval(expanded, task, detail.data, detail.error)
   if (wantedPollMs !== pollMs) setPollMs(wantedPollMs)
   const files = expanded ? task.files ?? detail.data?.files : undefined
+  const progress = task.segment_progress ?? detail.data?.segment_progress
   const featureSession = task.source === 'clip' || task.source === 'ha_resume'
   const featurePublication = task.source === 'clip' || task.source === 'ha_append'
   const label = rowStatus(task, lane)
@@ -288,7 +313,8 @@ function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; la
     <div id={detailsId} className={styles.fileDetails} hidden={!expanded}>
       {expanded && <>
         {detail.error && !task.files && <div className={styles.detailMessage} role="status">明细读取失败：{detail.error instanceof Error ? detail.error.message : String(detail.error)}<button type="button" onClick={() => void detail.mutate()}>重试</button></div>}
-        {files ? (files.length ? <FileRows files={files} task={task} /> : <p className={styles.detailMessage}>此任务暂无文件明细。</p>)
+        {progress?.parts.length ? <SegmentRows progress={progress} files={files ?? []} />
+          : files ? (files.length ? <FileRows files={files} task={task} /> : <p className={styles.detailMessage}>此任务暂无文件明细。</p>)
           : !detail.error && <p className={styles.detailMessage} role="status">正在读取文件明细…</p>}
       </>}
     </div>

@@ -1,3 +1,4 @@
+import type { SegmentProgress } from './segment-submission'
 import { apiFetch, handleResponse } from './api-streamer'
 
 export type UploadSource = 'automatic' | 'manual' | 'clip' | 'sync' | 'ha' | 'ha_append' | 'ha_resume'
@@ -39,6 +40,7 @@ export interface UploadQueueTask {
   template_name: string | null
   state: UploadState | string
   phase: string | null
+  segment_progress?: SegmentProgress | null
   processing?: ProcessingProgress | null
   processing_history?: ProcessingProgress[]
   upload_line?: { name: string | null; mode: 'auto' | 'manual' | 'fallback' } | null
@@ -96,7 +98,7 @@ export const uploadStateMeta: Record<string, { label: string; tone: 'blue' | 'gr
 }
 
 export const uploadPhaseLabels: Record<string, string> = {
-  waiting_slot: '等待上传位置', waiting_segment: '等待新分段', processing: '处理中',
+  segment_blocked: '分段投稿待核对', waiting_slot: '等待上传位置', waiting_segment: '等待新分段', processing: '处理中',
   preparing_file: '准备文件', preparing_clips: '准备切片', remux: '转封装', rendering: '自动压制',
   initializing: '初始化', uploading: '上传中', retrying: '重试中', submitting: '提交稿件', finished: '已结束',
 }
@@ -130,7 +132,7 @@ export function queueLane(task: UploadQueueTask): QueueLane {
   switch (task.state) {
     case 'queued': return task.queue_position != null && task.queue_position > 0 ? 'fifo' : 'unranked'
     case 'retrying': return 'waiting'
-    case 'running': return task.phase === 'waiting_slot' || task.phase === 'waiting_segment' ? 'waiting' : 'active'
+    case 'running': return task.phase === 'segment_blocked' ? 'attention' : task.phase === 'waiting_slot' || task.phase === 'waiting_segment' ? 'waiting' : 'active'
     case 'submitting': return 'active'
     case 'partial': case 'failed': case 'interrupted': case 'paused': case 'unknown': return 'attention'
     case 'succeeded': case 'skipped': case 'cancelled': return 'history'

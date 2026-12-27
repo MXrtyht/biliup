@@ -461,6 +461,23 @@ const Global: React.FC<Props> = ({ disabled }) => {
           }}
         />
         <Form.Switch
+          field="segment_submit"
+          label="分段投稿（segment_submit）"
+          disabled={isSyncDownloader}
+          extraText={isSyncDownloader
+            ? '当前使用流式上传下载器，分段投稿不生效。'
+            : '下一场录制起，首段完成后立即投稿，后续分段按顺序追加到同一稿件。支持在直播间的上传节点单独设置。需要整场下载后处理的直播间仍统一投稿。'}
+          fieldStyle={{ alignSelf: 'stretch', padding: 0 }}
+        />
+        <div hidden={!values?.segment_submit || isSyncDownloader}>
+          <Form.Switch
+            field="segment_cleanup"
+            label="分段投稿成功后清理（segment_cleanup）"
+            extraText="B 站确认接收该分 P 后即可删除本地文件，无需等待审核。保留期、剪辑占用和自定义后处理仍然生效。投稿失败或结果未知时保留录像。"
+            fieldStyle={{ alignSelf: 'stretch', padding: 0 }}
+          />
+        </div>
+        <Form.Switch
           field="use_live_cover"
           extraText={
             <div style={{ fontSize: '14px' }}>

@@ -23,6 +23,8 @@ export const DELIVERABLE_KEYS = [
   'filename_prefix',
   'segment_processor_parallel',
   'uploader',
+  'segment_submit',
+  'segment_cleanup',
   'submit_api',
   'lines',
   'threads',

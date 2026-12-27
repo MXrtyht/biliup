@@ -7,6 +7,8 @@ import { IconPlusCircle, IconMinusCircle } from '@douyinfe/semi-icons'
 import type { FormApi } from '@douyinfe/semi-ui/lib/es/form'
 import useSWR from 'swr'
 import { fetcher, type LiveStreamerEntity } from '../lib/api-streamer'
+import SegmentSubmissionSettings from './SegmentSubmissionSettings'
+import type { InheritedSettings } from '../lib/segment-submission'
 import { downloadFormatPolicy, savedDownloadFormat } from '../lib/download-format'
 import { errorFieldPaths, findInvalidFieldElements } from '../lib/fleet-config'
 import { useMe } from '../lib/use-me'
@@ -100,7 +102,7 @@ export default function StreamerEditor({ entity, title, back, onOk, templateOpti
   const [expanded, setExpanded] = useState(false)
   const { can } = useMe()
   const hooks = can('streamer.hooks')
-  const configuration = useSWR<{ downloader?: string | null }>(!fleet && can('config.view') ? '/v1/configuration' : null, fetcher)
+  const configuration = useSWR<InheritedSettings>(!fleet && can('config.view') ? '/v1/configuration' : null, fetcher)
   const inheritedDownloader = configuration.data?.downloader
   const initValues = useMemo(() => {
     const initial = { ...entity, processing_flow: processingFlowFromEntity(entity) }
@@ -142,6 +144,13 @@ export default function StreamerEditor({ entity, title, back, onOk, templateOpti
       return
     }
     if (hooks) {
+      if (current.upload_streamers_id && current.override?.segment_submit === true &&
+        current.processing_flow?.downloaded_processor?.length) {
+        setSelected('upload')
+        setExpanded(true)
+        Notification.error({ title: '分段投稿与下载后处理冲突', content: '请选择统一投稿，或移除需要整场录像的下载后处理。' })
+        return
+      }
       for (const stage of PROCESSING_STAGES) {
         const error = validateProcessingFlow({ [stage.key]: current.processing_flow?.[stage.key] })
         if (error) {
@@ -183,17 +192,18 @@ export default function StreamerEditor({ entity, title, back, onOk, templateOpti
     <div ref={workspaceRef} className={styles.workspace}>
       <Form initValues={initValues} getFormApi={formApi => { api.current = formApi }} className={styles.workspaceForm}>
         <EditorPanels selected={selected} onSelect={setSelected} expanded={expanded} onExpandedChange={setExpanded}
-          hooks={hooks} fleet={fleet} templateOptions={templateOptions} extraFields={extraFields} inheritedDownloader={inheritedDownloader} configurationKnown={configuration.data != null} />
+          hooks={hooks} defaults={configuration.data} fleet={fleet} templateOptions={templateOptions} extraFields={extraFields} inheritedDownloader={inheritedDownloader} configurationKnown={configuration.data != null} />
       </Form>
     </div>
   </FormPage>
 }
 
-function EditorPanels({ selected, onSelect, expanded, onExpandedChange, hooks, fleet, templateOptions, extraFields, inheritedDownloader, configurationKnown }: {
+function EditorPanels({ selected, onSelect, expanded, onExpandedChange, hooks, defaults, fleet, templateOptions, extraFields, inheritedDownloader, configurationKnown }: {
   selected: FlowNode; onSelect: (node: FlowNode) => void; hooks: boolean; fleet?: boolean
   expanded: boolean; onExpandedChange: (expanded: boolean) => void
   templateOptions: Props['templateOptions']; extraFields?: React.ReactNode
   inheritedDownloader?: string | null
+  defaults?: InheritedSettings
   configurationKnown: boolean
 }) {
   const { values } = useFormState()
@@ -222,7 +232,7 @@ function EditorPanels({ selected, onSelect, expanded, onExpandedChange, hooks, f
           {FLOW_NODES[selected].title}
         </h2>
         {selected === 'downloaded_processor' && <p>整场下载和分段处理完成后触发一次，接收实际文件列表；普通录制在此步骤完成后上传，边录边传仅在录制结束后执行。</p>}
-        {selected === 'postprocessor' && <p>{values.upload_streamers_id ? '全部分段上传、投稿成功后，处理视频文件。' : '未配置上传：全部分段处理成功后，处理视频文件。'}</p>}
+        {selected === 'postprocessor' && <p>{values.upload_streamers_id ? '投稿成功后处理视频文件。开启分段清理且仅配置删除时，每段确认后单独清理。' : '未配置上传：全部分段处理成功后，处理视频文件。'}</p>}
       </header>
       {/* Keep every field registered so switching nodes never drops unsaved values. */}
       <div hidden={selected !== 'start'} data-flow-node="start">
@@ -371,6 +381,7 @@ function EditorPanels({ selected, onSelect, expanded, onExpandedChange, hooks, f
         <Form.Select showClear field="upload_streamers_id" label={{ text: '投稿模板', optional: true }}
           style={{ width: '100%' }} optionList={templateOptions} placeholder="不选择投稿模板"
           extraText="投稿标题、分区、账号等由所选投稿模板决定。" />
+        {hooks && <SegmentSubmissionSettings defaults={defaults} />}
       </div>
       <div hidden={!isProcessor} data-flow-node={isProcessor ? selected : 'postprocessor'}>
         {hooks ? <ProcessingFlowField field="processing_flow" noLabel stage={isProcessor ? selected : 'postprocessor'} />
