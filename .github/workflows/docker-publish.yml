@@ -6,6 +6,7 @@ on:
     branches:
       - master
       - fix/live-cover-1.5.1
+      - feat/segment-submit-1.5.1
 
     # Publish `v1.2.3` tags as releases.
     tags:
@@ -37,21 +38,25 @@ jobs:
       # On the release patch branch, test the Rust code here and smoke-test
       # both built images below instead of compiling the amd64 image twice.
       - name: Set up Node for the embedded frontend
-        if: github.ref == 'refs/heads/fix/live-cover-1.5.1'
+        if: github.ref == 'refs/heads/fix/live-cover-1.5.1' || github.ref == 'refs/heads/feat/segment-submit-1.5.1'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Test live cover selection and upload fallback
-        if: github.ref == 'refs/heads/fix/live-cover-1.5.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: github.ref == 'refs/heads/feat/segment-submit-1.5.1'
+        with:
+          cache-on-failure: true
+      - name: Test the embedded frontend and automatic uploads
+        if: github.ref == 'refs/heads/fix/live-cover-1.5.1' || github.ref == 'refs/heads/feat/segment-submit-1.5.1'
         env:
           CARGO_PROFILE_TEST_DEBUG: '0'
         run: |
           npm ci
           npm run build
-          cargo test --locked -p biliup-cli --lib -- cover_downloader::tests studio_defaults_and_missing_cover_are_safe
+          cargo test --locked -p biliup-cli --lib -- cover_downloader::tests studio_defaults_and_missing_cover_are_safe upload::segments::tests
 
       - name: Get PR number, repo URL, and branch name
-        if: github.ref != 'refs/heads/fix/live-cover-1.5.1'
+        if: github.ref != 'refs/heads/fix/live-cover-1.5.1' && github.ref != 'refs/heads/feat/segment-submit-1.5.1'
         run: |
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             pr_number=$(jq -r .number < "$GITHUB_EVENT_PATH")
@@ -67,7 +72,7 @@ jobs:
           echo "BRANCH_NAME=$branch_name" >> $GITHUB_ENV
 
       - name: Run tests
-        if: github.ref != 'refs/heads/fix/live-cover-1.5.1'
+        if: github.ref != 'refs/heads/fix/live-cover-1.5.1' && github.ref != 'refs/heads/feat/segment-submit-1.5.1'
         run: |
           if [ -f docker-compose.test.yml ]; then
             # runner 已移除 docker-compose v1，统一使用 compose v2 子命令
@@ -82,7 +87,7 @@ jobs:
           fi
 
       - name: Smoke test container
-        if: github.ref != 'refs/heads/fix/live-cover-1.5.1' && hashFiles('docker-compose.test.yml') == ''
+        if: github.ref != 'refs/heads/fix/live-cover-1.5.1' && github.ref != 'refs/heads/feat/segment-submit-1.5.1' && hashFiles('docker-compose.test.yml') == ''
         run: |
           docker run -d --name biliup-test -p 19159:19159 biliup-test
           for i in $(seq 1 30); do
@@ -103,7 +108,7 @@ jobs:
       IMAGE_NAME: ${{ needs.test.outputs.image }}
     name: Build for ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref != 'refs/heads/feat/segment-submit-1.5.1'
     permissions:
       contents: read
       packages: write
@@ -194,7 +199,7 @@ jobs:
     env:
       IMAGE_NAME: ${{ needs.test.outputs.image }}
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref != 'refs/heads/feat/segment-submit-1.5.1'
     permissions:
       packages: write
 

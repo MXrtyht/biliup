@@ -23,6 +23,8 @@ use tracing::{error, info};
 #[derive(Debug, Clone)]
 pub struct Context {
     pub(crate) download_end: Arc<crate::server::common::downloaded::SessionEnd>,
+    /// Frozen at recording start. None keeps the existing whole-session path.
+    pub(crate) segment_policy: Option<crate::server::common::upload::segments::Policy>,
     pub(crate) live_cover: SessionCover,
     id: i64,
     /// 工作器实例
@@ -42,6 +44,7 @@ impl Context {
         streamer_info.id = id;
         Self {
             download_end: Arc::default(),
+            segment_policy: None,
             live_cover: SessionCover::default(),
             id,
             worker,

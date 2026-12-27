@@ -79,6 +79,15 @@ pub trait LivePlugin: Send + Sync {
     fn matches(&self, url: &str) -> bool;
     async fn check_stream(&self, request: LiveRequest) -> LiveResult<LiveStatus>;
 
+    /// Stable platform broadcast start in Unix seconds, if the successful
+    /// probe supplies one. The local probe time cannot identify a broadcast.
+    async fn check_stream_with_start(
+        &self,
+        request: LiveRequest,
+    ) -> LiveResult<(LiveStatus, Option<u64>)> {
+        Ok((self.check_stream(request).await?, None))
+    }
+
     /// 是否支持批量直播检测。默认 false。
     /// 支持的平台可用一次请求判定多个直播间的开播状态（对齐 Python `BatchCheck`），
     /// 监控侧据此先批量过滤，未开播的房间跳过逐间检测。

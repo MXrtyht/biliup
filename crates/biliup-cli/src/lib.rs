@@ -241,6 +241,7 @@ pub async fn serve_on_with_desktop_token(
     }
 
     let fleet = server::fleet::start(&fleet, &service_register).await?;
+    let _segment_recovery = server::common::upload::segments::recover(&service_register).await;
 
     tracing::info!("migrations successfully ran, initializing axum server...");
     ApplicationController::serve_with_desktop_session(

@@ -52,6 +52,13 @@ impl LivePlugin for Bilibili {
     }
 
     async fn check_stream(&self, request: LiveRequest) -> LiveResult<LiveStatus> {
+        Ok(self.check_stream_with_start(request).await?.0)
+    }
+
+    async fn check_stream_with_start(
+        &self,
+        request: LiveRequest,
+    ) -> LiveResult<(LiveStatus, Option<u64>)> {
         BilibiliLive::new(request, self.wbi_signer.clone())
             .check_stream()
             .await
@@ -162,14 +169,14 @@ impl BilibiliLive {
         }
     }
 
-    async fn check_stream(&mut self) -> LiveResult<LiveStatus> {
+    async fn check_stream(&mut self) -> LiveResult<(LiveStatus, Option<u64>)> {
         let url = self.resolve_url().await?;
         let room_id = self.room_id(&url)?;
         self.url = url;
 
         let headers = self.headers(&self.url)?;
         let Some(profile) = self.get_room_info(&room_id, headers.clone()).await? else {
-            return Ok(LiveStatus::Offline);
+            return Ok((LiveStatus::Offline, None));
         };
         self.room_id = Some(profile.room_id);
         let mut candidates = self
@@ -179,7 +186,7 @@ impl BilibiliLive {
             // fmp4 流可能尚未转码完成：等待窗口内按未开播处理，超时后回退 stream(flv) 协议
             if now_unix().saturating_sub(profile.live_start_time) <= self.hls_transcode_timeout {
                 warn!("{}: 暂未提供 hls_fmp4 流，等待下一次检测", self.name);
-                return Ok(LiveStatus::Offline);
+                return Ok((LiveStatus::Offline, None));
             }
             candidates = self
                 .get_stream_candidates(&profile, headers, "stream")
@@ -191,7 +198,7 @@ impl BilibiliLive {
         let raw_stream_url = self.select_stream_url(&candidates).await?;
         let danmaku = self.danmaku_source();
 
-        Ok(LiveStatus::Live {
+        let status = LiveStatus::Live {
             stream: Box::new(LiveStream {
                 name: self.name.clone(),
                 url: self.url.clone(),
@@ -213,7 +220,9 @@ impl BilibiliLive {
                 downloader_hint: DownloaderHint::StreamGears,
                 runtime_options: None,
             }),
-        })
+        };
+        let start = profile.live_start_time;
+        Ok((status, (start > 0).then_some(start)))
     }
 
     async fn resolve_url(&self) -> LiveResult<String> {

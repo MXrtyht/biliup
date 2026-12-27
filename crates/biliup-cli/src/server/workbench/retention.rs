@@ -629,6 +629,15 @@ where
                      WHERE gm.source_session_id = s.id AND gs.retain_until > ?1)) AS referenced
          FROM segments g JOIN stream_sessions s ON s.id = g.session_id
          WHERE g.state IN ('finished', 'pending_delete')
+           AND NOT EXISTS (
+               SELECT 1 FROM segment_submissions sub
+               WHERE sub.session_id=g.session_id
+                 AND NOT EXISTS (
+                   SELECT 1 FROM segment_submission_parts part
+                   WHERE part.segment_id=g.id AND part.state='confirmed'
+                     AND sub.finished=1
+                 )
+           )
            AND NOT EXISTS (SELECT 1 FROM editor_sources r JOIN segments e ON e.id=r.segment_id WHERE e.path=g.path)
            AND NOT EXISTS (SELECT 1 FROM render_sources r JOIN render_jobs j ON j.id = r.job_id
                            WHERE r.segment_id = g.id AND j.state IN ('queued','running'))

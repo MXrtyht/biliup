@@ -199,10 +199,10 @@ impl Monitor {
         let result = tokio::select! {
             biased;
             _ = monitor_changes.changed() => return Some(Duration::ZERO),
-            result = plugin.check_stream(request) => result,
+            result = plugin.check_stream_with_start(request) => result,
         };
         match result {
-            Ok(LiveStatus::Live { stream }) => {
+            Ok((LiveStatus::Live { stream }, broadcast_start)) => {
                 // 检测期间被暂停了（界面上点了暂停、Fleet 节点启动时恢复暂停状态）：不开录。
                 // 暂停时已经移出队列，这里也不放回，等恢复时再入队
                 if monitor_changes.has_changed().unwrap_or(true)
@@ -241,17 +241,10 @@ impl Monitor {
                 room.set_rejection(None);
                 let mut info = streamer_info(&stream);
                 info.name = room.live_streamer.remark.clone();
-                let session = match workbench::store::open_session(
-                    &self.pool,
-                    room.live_streamer.id,
-                    &info,
-                    workbench::recorder::now_ms(),
-                    // A new recorder owns a new source; continuity is confirmed in the workbench.
-                    0,
-                )
-                .await
-                {
-                    Ok(session) => session,
+                let (session, policy) = match crate::server::common::upload::segments::open_session(
+                    &self.pool, &room, &info, broadcast_start,
+                ).await {
+                    Ok(opened) => opened,
                     Err(e) => {
                         drop(download_slot);
                         error!(e=?e, "插入数据库失败");
@@ -290,7 +283,8 @@ impl Monitor {
                     info!(url = url, "room: is live -> 开播了");
                 }
 
-                let context = Context::new(session.id, room.clone(), self.pool.clone(), *stream);
+                let mut context = Context::new(session.id, room.clone(), self.pool.clone(), *stream);
+                context.segment_policy = policy;
                 let downloader = plugin.clone();
                 let uploader = self.uploader.clone();
                 let rooms_handle = Arc::clone(self);
@@ -312,7 +306,7 @@ impl Monitor {
 
                 info!("成功开始录制 {}", url);
             }
-            Ok(LiveStatus::Offline) => {
+            Ok((LiveStatus::Offline, _)) => {
                 drop(download_slot);
                 // 探测结果推翻了上一轮的策略判定，清掉以免界面停在旧原因上
                 room.set_rejection(None);

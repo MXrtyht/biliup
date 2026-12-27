@@ -195,6 +195,8 @@ pub struct TaskView {
     pub next_retry_at: Option<i64>,
     pub error: Option<String>,
     pub bvid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_progress: Option<super::upload::segments::progress::Progress>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -427,6 +429,7 @@ impl UploadObservations {
             next_retry_at: None,
             error: None,
             bvid: None,
+            segment_progress: None,
             created_at: time,
             updated_at: time,
         };

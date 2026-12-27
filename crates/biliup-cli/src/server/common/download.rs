@@ -174,7 +174,7 @@ impl SegmentEventProcessor {
         }
 
         if filtered {
-            self.spawn_audio_check(event, settled, None);
+            self.spawn_audio_check(event, settled, None, false);
             return Ok(());
         }
 
@@ -203,14 +203,14 @@ impl SegmentEventProcessor {
             }
             Some(tx) => tx.clone(),
         };
-        if protected {
+        if protected && self.ctx.segment_policy.is_none() {
             tx.try_send(event)
                 .change_context(AppError::Custom("Failed to send to buffer".to_string()))?;
             self.sent.fetch_add(1, Ordering::Release);
         } else {
             // Independent of the uploader's login/slot availability, and off
             // the downloader's synchronous segment callback.
-            self.spawn_audio_check(event, settled, Some(tx));
+            self.spawn_audio_check(event, settled, Some(tx), protected);
         }
 
         Ok(())
@@ -221,6 +221,7 @@ impl SegmentEventProcessor {
         event: SegmentInfo,
         settled: futures::future::Shared<futures::future::BoxFuture<'static, ()>>,
         output: Option<Sender<SegmentInfo>>,
+        protected: bool,
     ) {
         // Preserve recording order even if recorder barriers settle together.
         let previous = self.last_processing.take();
@@ -241,10 +242,24 @@ impl SegmentEventProcessor {
                 previous.await;
             }
             settled.await;
-            if let Err(e) =
-                crate::server::common::upload::prepare_segment_audio(&ctx, &event.prev_file_path)
-                    .await
-            {
+            let audio = if protected {
+                // Masked recordings are repaired only after their safe render.
+                Ok(())
+            } else {
+                crate::server::common::upload::prepare_segment_audio(&ctx, &event.prev_file_path).await
+            };
+            if output.is_some() && ctx.segment_policy.is_some() {
+                // Journal before the asynchronous handoff. A failed predecessor
+                // must leave an explicit gap, even if a later file is ready.
+                let blocked = failed.load(Ordering::Acquire) || audio.is_err();
+                if let Err(e) = crate::server::common::upload::segments::enqueue(&ctx, &event, blocked).await {
+                    failed.store(true, Ordering::Release);
+                    error!(error=?e, "分段入队失败，本场剩余文件将保留");
+                    let _ = completion.send(());
+                    return;
+                }
+            }
+            if let Err(e) = audio {
                 failed.store(true, Ordering::Release);
                 error!(file = ?event.prev_file_path, error = %e,
                     "分段音频检查或修复失败，保留原片并阻止投稿和后处理");

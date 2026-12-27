@@ -147,6 +147,18 @@ pub struct Config {
     #[serde(default)]
     pub uploader: Option<String>,
 
+    /// 仅普通落盘录制。首段建稿，后续按顺序编辑同一稿件。
+    #[builder(default)]
+    #[serde(default)]
+    #[patch(attribute(serde(skip_serializing_if = "Option::is_none")))]
+    pub segment_submit: bool,
+
+    /// 仅提前执行原本就配置的 rm，不改变自定义后处理。
+    #[builder(default)]
+    #[serde(default)]
+    #[patch(attribute(serde(skip_serializing_if = "Option::is_none")))]
+    pub segment_cleanup: bool,
+
     /// 投稿接口：web（默认）| app | b-cut-android
     #[serde(default)]
     pub submit_api: Option<String>,

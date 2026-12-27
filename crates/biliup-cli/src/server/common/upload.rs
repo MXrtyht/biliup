@@ -37,6 +37,8 @@ use tokio::pin;
 use tokio::task::{JoinError, JoinSet};
 use tracing::{error, info, warn};
 
+pub(crate) mod segments;
+
 // 辅助结构体
 #[derive(Clone)]
 pub(crate) struct UploadContext {
@@ -67,6 +69,11 @@ where
             task.source("ha");
         }
         return plan.run(rx, ctx, upload_config).await;
+    }
+    if let Some(policy) = ctx.segment_policy {
+        return super::webhook::on_failure(
+            ctx, segments::run(rx, ctx, upload_config, policy).await,
+        ).await;
     }
     let paths =
         super::webhook::on_failure(ctx, upload_and_submit(rx, ctx, upload_config).await).await?;
@@ -434,174 +441,12 @@ where
     let mut prepared = Vec::new();
     pin!(rx);
     // 流式处理后续事件
-    while let Some(mut event) = rx.next().await {
-        if let Some(task) = TaskObservation::current() {
-            task.phase("processing");
-        }
-        if let Some(ready) = event.ready.take() {
-            ready.0.await;
-        }
-        let config = ctx.config();
-        let override_cfg = &ctx.live_streamer().override_cfg;
-        let protect =
-            crate::server::common::processing::masking::masking_required(&config, override_cfg)
-                || crate::server::common::processing::requires_masking(segment_processors);
-        // Keep the original recording size as the filtering criterion. Encoding
-        // can substantially shrink a video; changing the threshold to encoded
-        // bytes would filter recordings that were previously eligible.
-        let protected_input = protect
-            || crate::server::common::processing::masking::is_unmasked(&event.prev_file_path);
-        let original_bytes = std::fs::metadata(&event.prev_file_path)
-            .ok()
-            .map(|m| m.len())
-            .or(event.size_bytes);
-        let minimum_bytes = config.filtering_threshold.saturating_mul(1_000_000);
-        let filtered_after_mask =
-            protected_input && original_bytes.is_some_and(|bytes| bytes < minimum_bytes);
-        if protect {
-            match crate::server::common::processing::masking::quarantine(&event.prev_file_path) {
-                Ok(path) => event.prev_file_path = path,
-                Err(e) => {
-                    error!(file = ?event.prev_file_path, error = %e, "无法隔离未遮挡录像，跳过投稿");
-                    continue;
-                }
-            }
-        }
-        // Native effects and user hooks are one ordered, path-mutating chain.
-        let steps = match crate::server::common::processing::steps(
-            &config,
-            override_cfg,
-            segment_processors,
-        ) {
-            Ok(steps) => steps,
-            Err(error) => {
-                error!(%error, "处理配置无效，本段停止投稿");
-                continue;
-            }
+    while let Some(event) = rx.next().await {
+        // Whole-session mode historically skips failed inputs. Incremental
+        // submissions use the same preparation but stop at a gap in the order.
+        let Ok(Some(paths)) = prepare_segment(event, segment_processors, ctx).await else {
+            continue;
         };
-        if protected_input
-            && !steps.iter().any(
-                |step| matches!(step, HookStep::Render { render } if !render.regions.is_empty()),
-            )
-        {
-            error!(file=?event.prev_file_path, "隔离原片缺少有效遮挡步骤，本段停止处理和投稿");
-            continue;
-        }
-        let original = event.prev_file_path.clone();
-        let mut paths = segment_paths(&event);
-        let source = if steps.iter().any(|s| matches!(s, HookStep::Render { .. })) {
-            let row =
-                sqlx::query_as::<_, (i64, i64, Option<i64>, Option<i64>)>("SELECT id,start_ms,end_ms,recorded_at_ms FROM segments WHERE session_id=? AND path=?")
-                    .bind(ctx.id()).bind(crate::server::workbench::segment_path(&original).to_string_lossy().as_ref())
-                    .fetch_optional(ctx.pool()).await;
-            let row = match row {
-                Ok(row) => row,
-                Err(error) => {
-                    error!(%error, "读取分段时间信息失败，本段停止投稿");
-                    continue;
-                }
-            };
-            row.and_then(|(id, start, end, origin)| {
-                end.filter(|end| *end > start).map(|end| {
-                    crate::server::common::processing::model::RenderSource {
-                        segment_id: id,
-                        source_session_id: ctx.id(),
-                        path: original.clone(),
-                        danmaku_path: event.danmaku_file_path.clone(),
-                        start_ms: start,
-                        end_ms: end,
-                        source_origin_ms: origin,
-                        trim_start_ms: 0,
-                        trim_end_ms: end - start,
-                    }
-                })
-            })
-        } else {
-            None
-        };
-        let replaced =
-            match process_video_paths_with_source(&mut paths, &steps, source.as_ref()).await {
-                Ok(replaced) => replaced,
-                Err(error) => {
-                    error!(%error, file = ?original, "segment_processor 失败，本段停止投稿");
-                    if let Some(task) = TaskObservation::current() {
-                        task.file(
-                            &original.file_name().unwrap_or_default().to_string_lossy(),
-                            original_bytes,
-                        )
-                        .finish(Some(&format!("分段后处理失败：{error}")));
-                        task.phase("waiting_segment");
-                    }
-                    continue;
-                }
-            };
-        if let Some(path) = paths.first() {
-            event.prev_file_path = path.clone();
-        }
-        if crate::server::common::processing::masking::is_unmasked(&event.prev_file_path)
-            || (protected_input
-                && !steps.iter().any(
-                    |s| matches!(s, HookStep::Render { render } if !render.regions.is_empty()),
-                ))
-        {
-            error!(file = ?event.prev_file_path, "本段未完成画面遮挡，已阻止投稿和后处理");
-            continue;
-        }
-        if original != event.prev_file_path {
-            if let Err(error) = update_processed_path(
-                ctx,
-                &original,
-                &event.prev_file_path,
-                &replaced,
-                event.danmaku_file_path.as_deref(),
-            )
-            .await
-            {
-                error!(%error, "更新处理后的录像路径失败，本段停止投稿");
-                continue;
-            }
-            if crate::server::common::processing::masking::is_unmasked(&original)
-                && let Err(error) = tokio::fs::remove_file(&original).await
-            {
-                warn!(%error, file=?original, "已发布遮挡视频，但隔离原片清理失败");
-            }
-        } else if steps.iter().any(|s| matches!(s, HookStep::Remux { .. })) {
-            let retained = crate::server::workbench::segment_path(&event.prev_file_path)
-                .to_string_lossy()
-                .into_owned();
-            let _ = sqlx::query(
-                "INSERT INTO filelist (file, session_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM filelist WHERE file = ? AND session_id = ?)",
-            )
-            .bind(&retained)
-            .bind(ctx.id())
-            .bind(&retained)
-            .bind(ctx.id())
-            .execute(ctx.pool())
-            .await;
-        }
-        if filtered_after_mask {
-            // Size filtering still suppresses upload/postprocessors. Apply it
-            // only after masking so retention pins never preserve an unmasked
-            // original indefinitely. Retention decides whether to delete or keep
-            // the safe result exactly as it does for ordinary small segments.
-            let paths = segment_paths(&event);
-            let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
-            let retention = Retention::without_delay(ctx.pool().clone());
-            match crate::server::workbench::retention::remove(&retention, &refs).await {
-                Ok(outcome) => info!(
-                    streamer_id = ctx.live_streamer().id,
-                    file = ?event.prev_file_path,
-                    original_bytes,
-                    minimum_bytes,
-                    ?outcome,
-                    "录像遮挡已完成，原始分段小于碎片过滤阈值，跳过投稿与后处理"
-                ),
-                Err(e) => error!(file = ?event.prev_file_path, error = %e,
-                    "遮挡后碎片过滤清理失败，保留安全输出并跳过投稿与后处理"),
-            }
-            continue;
-        }
-
         if deferred {
             prepared.push(super::downloaded::HookFile::from_paths(paths));
         } else {
@@ -622,6 +467,180 @@ where
         }
     }
     Ok(uploaded)
+}
+
+async fn prepare_segment(
+    mut event: SegmentInfo,
+    segment_processors: &[HookStep],
+    ctx: &Context,
+) -> AppResult<Option<Vec<PathBuf>>> {
+    if let Some(task) = TaskObservation::current() {
+        task.phase("processing");
+    }
+    if let Some(ready) = event.ready.take() {
+        ready.0.await;
+    }
+    let config = ctx.config();
+    let override_cfg = &ctx.live_streamer().override_cfg;
+    let protect =
+        crate::server::common::processing::masking::masking_required(&config, override_cfg)
+            || crate::server::common::processing::requires_masking(segment_processors);
+    // Keep the original recording size as the filtering criterion. Encoding
+    // can substantially shrink a video; changing the threshold to encoded
+    // bytes would filter recordings that were previously eligible.
+    let protected_input = protect
+        || crate::server::common::processing::masking::is_unmasked(&event.prev_file_path);
+    let original_bytes = std::fs::metadata(&event.prev_file_path)
+        .ok()
+        .map(|m| m.len())
+        .or(event.size_bytes);
+    let minimum_bytes = config.filtering_threshold.saturating_mul(1_000_000);
+    let filtered_after_mask =
+        protected_input && original_bytes.is_some_and(|bytes| bytes < minimum_bytes);
+    if protect {
+        match crate::server::common::processing::masking::quarantine(&event.prev_file_path) {
+            Ok(path) => event.prev_file_path = path,
+            Err(e) => {
+                error!(file = ?event.prev_file_path, error = %e, "无法隔离未遮挡录像，跳过投稿");
+                return Err(AppError::Custom("无法隔离原片".into()).into());
+            }
+        }
+    }
+    // Native effects and user hooks are one ordered, path-mutating chain.
+    let steps = match crate::server::common::processing::steps(
+        &config,
+        override_cfg,
+        segment_processors,
+    ) {
+        Ok(steps) => steps,
+        Err(error) => {
+            error!(%error, "处理配置无效，本段停止投稿");
+            return Err(AppError::Custom("分段处理配置无效".into()).into());
+        }
+    };
+    if protected_input
+        && !steps.iter().any(
+            |step| matches!(step, HookStep::Render { render } if !render.regions.is_empty()),
+        )
+    {
+        error!(file=?event.prev_file_path, "隔离原片缺少有效遮挡步骤，本段停止处理和投稿");
+        return Err(AppError::Custom("缺少画面遮挡步骤".into()).into());
+    }
+    let original = event.prev_file_path.clone();
+    let mut paths = segment_paths(&event);
+    let source = if steps.iter().any(|s| matches!(s, HookStep::Render { .. })) {
+        let row =
+            sqlx::query_as::<_, (i64, i64, Option<i64>, Option<i64>)>("SELECT id,start_ms,end_ms,recorded_at_ms FROM segments WHERE session_id=? AND path=?")
+                .bind(ctx.id()).bind(crate::server::workbench::segment_path(&original).to_string_lossy().as_ref())
+                .fetch_optional(ctx.pool()).await;
+        let row = match row {
+            Ok(row) => row,
+            Err(error) => {
+                error!(%error, "读取分段时间信息失败，本段停止投稿");
+                return Err(AppError::Custom("分段时间信息读取失败".into()).into());
+            }
+        };
+        row.and_then(|(id, start, end, origin)| {
+            end.filter(|end| *end > start).map(|end| {
+                crate::server::common::processing::model::RenderSource {
+                    segment_id: id,
+                    source_session_id: ctx.id(),
+                    path: original.clone(),
+                    danmaku_path: event.danmaku_file_path.clone(),
+                    start_ms: start,
+                    end_ms: end,
+                    source_origin_ms: origin,
+                    trim_start_ms: 0,
+                    trim_end_ms: end - start,
+                }
+            })
+        })
+    } else {
+        None
+    };
+    let replaced =
+        match process_video_paths_with_source(&mut paths, &steps, source.as_ref()).await {
+            Ok(replaced) => replaced,
+            Err(error) => {
+                error!(%error, file = ?original, "segment_processor 失败，本段停止投稿");
+                if let Some(task) = TaskObservation::current() {
+                    task.file(
+                        &original.file_name().unwrap_or_default().to_string_lossy(),
+                        original_bytes,
+                    )
+                    .finish(Some(&format!("分段后处理失败：{error}")));
+                    task.phase("waiting_segment");
+                }
+                return Err(AppError::Custom("分段后处理失败".into()).into());
+            }
+        };
+    if let Some(path) = paths.first() {
+        event.prev_file_path = path.clone();
+    }
+    if crate::server::common::processing::masking::is_unmasked(&event.prev_file_path)
+        || (protected_input
+            && !steps.iter().any(
+                |s| matches!(s, HookStep::Render { render } if !render.regions.is_empty()),
+            ))
+    {
+        error!(file = ?event.prev_file_path, "本段未完成画面遮挡，已阻止投稿和后处理");
+        return Err(AppError::Custom("画面遮挡未完成".into()).into());
+    }
+    if original != event.prev_file_path {
+        if let Err(error) = update_processed_path(
+            ctx,
+            &original,
+            &event.prev_file_path,
+            &replaced,
+            event.danmaku_file_path.as_deref(),
+        )
+        .await
+        {
+            error!(%error, "更新处理后的录像路径失败，本段停止投稿");
+            return Err(AppError::Custom("更新处理路径失败".into()).into());
+        }
+        if crate::server::common::processing::masking::is_unmasked(&original)
+            && let Err(error) = tokio::fs::remove_file(&original).await
+        {
+            warn!(%error, file=?original, "已发布遮挡视频，但隔离原片清理失败");
+        }
+    } else if steps.iter().any(|s| matches!(s, HookStep::Remux { .. })) {
+        let retained = crate::server::workbench::segment_path(&event.prev_file_path)
+            .to_string_lossy()
+            .into_owned();
+        let _ = sqlx::query(
+            "INSERT INTO filelist (file, session_id) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM filelist WHERE file = ? AND session_id = ?)",
+        )
+        .bind(&retained)
+        .bind(ctx.id())
+        .bind(&retained)
+        .bind(ctx.id())
+        .execute(ctx.pool())
+        .await;
+    }
+    if filtered_after_mask {
+        // Size filtering still suppresses upload/postprocessors. Apply it
+        // only after masking so retention pins never preserve an unmasked
+        // original indefinitely. Retention decides whether to delete or keep
+        // the safe result exactly as it does for ordinary small segments.
+        let paths = segment_paths(&event);
+        let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+        let retention = Retention::without_delay(ctx.pool().clone());
+        match crate::server::workbench::retention::remove(&retention, &refs).await {
+            Ok(outcome) => info!(
+                streamer_id = ctx.live_streamer().id,
+                file = ?event.prev_file_path,
+                original_bytes,
+                minimum_bytes,
+                ?outcome,
+                "录像遮挡已完成，原始分段小于碎片过滤阈值，跳过投稿与后处理"
+            ),
+            Err(e) => error!(file = ?event.prev_file_path, error = %e,
+                "遮挡后碎片过滤清理失败，保留安全输出并跳过投稿与后处理"),
+        }
+        return Ok(None);
+    }
+    Ok(Some(paths))
 }
 
 async fn upload_prepared<U, Fut>(paths: Vec<PathBuf>, upload: &U, uploaded: &mut UploadedVideos)
@@ -1413,7 +1432,7 @@ mod tests {
         Context::new(1, worker, pool, live)
     }
 
-    fn test_context(config: Config) -> Context {
+    pub(super) fn test_context(config: Config) -> Context {
         use crate::server::infrastructure::context::Worker;
         use crate::server::infrastructure::models::live_streamer::LiveStreamer;
         let streamer: LiveStreamer = serde_json::from_value(serde_json::json!({
