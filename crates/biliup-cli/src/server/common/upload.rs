@@ -2834,7 +2834,7 @@ mod credit_tests {
         assert!(template_credits(Some(&serde_json::Value::Null)).is_empty());
     }
 
-    fn fake_bilibili() -> BiliBili {
+    pub(super) fn fake_bilibili() -> BiliBili {
         BiliBili {
             client: reqwest::Client::new(),
             login_info: serde_json::from_value(serde_json::json!({
@@ -2847,7 +2847,7 @@ mod credit_tests {
         }
     }
 
-    fn template(description: &str, credits: serde_json::Value) -> UploadStreamer {
+    pub(super) fn template(description: &str, credits: serde_json::Value) -> UploadStreamer {
         serde_json::from_value(serde_json::json!({
             "id": 3,
             "template_name": "羊",

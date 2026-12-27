@@ -135,3 +135,170 @@ async fn deferred_and_replaced_sources_are_protected() {
     assert!(clean(&ctx, &part).await.is_err());
     assert!(path2.exists());
 }
+
+struct SimulatedArchive {
+    client: BiliBili,
+    videos: Mutex<Vec<Video>>,
+    writes: Mutex<Vec<&'static str>>,
+    lose_first_reply: bool,
+}
+
+impl SimulatedArchive {
+    fn new(lose_first_reply: bool) -> Self {
+        Self {
+            client: super::super::credit_tests::fake_bilibili(),
+            videos: Mutex::new(Vec::new()),
+            writes: Mutex::new(Vec::new()),
+            lose_first_reply,
+        }
+    }
+}
+
+impl Archive for SimulatedArchive {
+    fn client(&self) -> &BiliBili { &self.client }
+
+    async fn read(&self, aid: u64) -> AppResult<Studio> {
+        assert_eq!(aid, 42);
+        Ok(serde_json::from_value(serde_json::json!({
+            "aid": aid, "title": "主播改了标题", "tid": 27,
+            "cover": "first-cover", "videos": self.videos.lock().unwrap().clone(),
+        })).unwrap())
+    }
+
+    async fn find(&self, video: &Video) -> AppResult<Receipt> {
+        let remote = self.videos.lock().unwrap();
+        if remote.len() != 1 || remote[0].filename != video.filename {
+            return Err(problem("no matching archive"));
+        }
+        Ok(receipt())
+    }
+
+    async fn submit(&self, studio: &Studio, _: Option<&str>) -> AppResult<ResponseData> {
+        self.writes.lock().unwrap().push("create");
+        assert_eq!(studio.videos.len(), 1);
+        let mut first = studio.videos[0].clone();
+        assert!(first.cid.is_none());
+        first.cid = Some(12);
+        self.videos.lock().unwrap().push(first);
+        if self.lose_first_reply {
+            return Err(problem("simulated timeout after creation"));
+        }
+        Ok(serde_json::from_value(serde_json::json!({
+            "code": 0, "message": "ok", "data": {"aid": 42, "bvid": "BVtest"}
+        })).unwrap())
+    }
+
+    async fn edit(&self, studio: &Studio, _: Option<&str>) -> AppResult<()> {
+        self.writes.lock().unwrap().push("edit");
+        assert_eq!(studio.aid, Some(42));
+        assert_eq!(studio.cover, "first-cover");
+        assert_eq!(studio.title, "主播改了标题");
+        assert_eq!(studio.videos.len(), 2);
+        assert_eq!(studio.videos[0].cid, Some(12));
+        let mut second = studio.videos[1].clone();
+        assert!(second.cid.is_none());
+        second.cid = Some(13);
+        self.videos.lock().unwrap().push(second);
+        Err(problem("simulated timeout after edit"))
+    }
+}
+
+async fn publish_head(ctx: &Context, api: &SimulatedArchive) -> AppResult<()> {
+    let part = next(ctx.pool(), ctx.id()).await.unwrap().unwrap();
+    let video: Video = serde_json::from_str(part.video_json.as_ref().unwrap()).unwrap();
+    let template = super::super::credit_tests::template("", serde_json::Value::Null);
+    submit_uploaded(ctx, api, &template, &part, video, Policy { early: true }).await
+}
+
+#[tokio::test]
+async fn create_while_live_then_append_and_reconcile_lost_edit_without_rewriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = fixture(dir.path(), Config::default()).await;
+    let api = SimulatedArchive::new(false);
+    let first = dir.path().join("one.flv");
+    let second = dir.path().join("two.flv");
+    sqlx::query("UPDATE stream_sessions SET ended_at=NULL WHERE id=1")
+        .execute(ctx.pool()).await.unwrap();
+    queue_file(&ctx, &first).await;
+    std::fs::write(&second, b"next part still being recorded").unwrap();
+    publish_head(&ctx, &api).await.unwrap();
+    assert!(!first.exists() && second.exists());
+    let id = queue_file(&ctx, &second).await;
+    sqlx::query("UPDATE segment_submission_parts SET video_json=? WHERE segment_id=?")
+        .bind(serde_json::to_string(&Video::new("second-key")).unwrap())
+        .bind(id).execute(ctx.pool()).await.unwrap();
+    assert!(publish_head(&ctx, &api).await.is_err());
+    assert_eq!(next(ctx.pool(), 1).await.unwrap().unwrap().state, "unknown");
+    assert!(second.exists());
+    publish_head(&ctx, &api).await.unwrap();
+    assert!(!second.exists());
+    assert_eq!(*api.writes.lock().unwrap(), ["create", "edit"]);
+    let row: (i64, String, i64) = sqlx::query_as(
+        "SELECT aid,bvid,confirmed_parts FROM segment_submissions WHERE session_id=1",
+    ).fetch_one(ctx.pool()).await.unwrap();
+    assert_eq!(row, (42, "BVtest".to_owned(), 2));
+}
+
+#[tokio::test]
+async fn missing_first_receipt_never_creates_a_second_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = fixture(dir.path(), Config::default()).await;
+    let api = SimulatedArchive::new(true);
+    let path = dir.path().join("first.flv");
+    queue_file(&ctx, &path).await;
+    assert!(publish_head(&ctx, &api).await.is_err());
+    assert!(path.exists());
+    let first = api.videos.lock().unwrap().pop().unwrap();
+    assert!(publish_head(&ctx, &api).await.is_err());
+    assert!(path.exists());
+    api.videos.lock().unwrap().push(first);
+    publish_head(&ctx, &api).await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(*api.writes.lock().unwrap(), ["create"]);
+}
+
+#[tokio::test]
+async fn unchanged_policy_cannot_authorize_removal_of_replaced_files_at_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = fixture(dir.path(), Config::default()).await;
+    let path = dir.path().join("kept.flv");
+    queue_file(&ctx, &path).await;
+    let part = next(ctx.pool(), 1).await.unwrap().unwrap();
+    acknowledge(ctx.pool(), 1, &part, &receipt()).await.unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+    assert!(finish(&ctx, Policy { early: false }).await.is_err());
+    assert!(path.exists());
+}
+
+#[tokio::test]
+async fn progress_keeps_recording_and_upload_separate_from_publication() {
+    use crate::server::common::upload_observation::UploadObservations;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = fixture(dir.path(), Config::default()).await;
+    let pool = ctx.pool();
+    let file = dir.path().join("first.flv");
+    queue_file(&ctx, &file).await;
+    store::insert_segment(pool, 1, "next.flv", "flv", 300, 300).await.unwrap();
+    let observations = UploadObservations::new(pool.clone());
+    let guard = observations.register(NewTask {
+        source: "automatic", scheduler_group: "automatic-pool", title: "test",
+        streamer_name: None, session_id: Some(1), template_name: None, fifo: false,
+    });
+    let mut task = observations.detail_cached(guard.observation().id()).unwrap().task;
+    progress::attach(pool, vec![&mut task]).await.unwrap();
+    let before = serde_json::to_value(&task).unwrap();
+    assert_eq!(before["segment_progress"]["confirmed"], 0);
+    assert_eq!(before["segment_progress"]["parts"][0]["state"], "uploaded");
+    assert_eq!(before["segment_progress"]["parts"][1]["state"], "recording");
+    let part = next(pool, 1).await.unwrap().unwrap();
+    acknowledge(pool, 1, &part, &receipt()).await.unwrap();
+    clean(&ctx, &part).await.unwrap();
+    let mut task = observations.detail_cached(guard.observation().id()).unwrap().task;
+    progress::attach(pool, vec![&mut task]).await.unwrap();
+    let after = serde_json::to_value(&task).unwrap();
+    assert_eq!(after["bvid"], "BVtest");
+    assert_eq!(after["segment_progress"]["confirmed"], 1);
+    assert_eq!(after["segment_progress"]["parts"][0]["local"], "deleted");
+    assert_eq!(after["segment_progress"]["parts"][0]["name"], "first.flv");
+    assert_eq!(after["segment_progress"]["parts"][1]["state"], "recording");
+}

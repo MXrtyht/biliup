@@ -152,6 +152,13 @@ async fn next(pool: &ConnectionPool, session: i64) -> sqlx::Result<Option<Part>>
 // Called in recorder order after the index writer has settled. Only completed
 // files handed off by the recorder qualify. Never auto-upload directory matches.
 pub(crate) async fn enqueue(ctx: &Context, event: &SegmentInfo, failed: bool) -> AppResult<()> {
+    let requires_mask = crate::server::common::processing::masking::masking_required(
+        &ctx.config(), &ctx.live_streamer().override_cfg,
+    ) || crate::server::common::processing::requires_masking(
+        ctx.live_streamer().segment_processor.as_deref().unwrap_or_default(),
+    ) || crate::server::common::processing::masking::is_unmasked(&event.prev_file_path);
+    let stamp = file_stamp(&event.prev_file_path).ok();
+    let failed = failed || stamp.is_none();
     let paths = serde_json::to_string(&segment_paths(event)).change_context(AppError::Unknown)?;
     let path = segment_path(&event.prev_file_path);
     let id = sqlx::query_scalar::<_, i64>(
@@ -162,11 +169,12 @@ pub(crate) async fn enqueue(ctx: &Context, event: &SegmentInfo, failed: bool) ->
             "找不到已关闭的录像分段，已保留本地文件".into(),
         ))?;
     sqlx::query(
-        "INSERT INTO segment_submission_parts(session_id,segment_id,part_no,state,paths_json)
-         SELECT ?1,?2,coalesce(max(part_no),0)+1,?3,?4
+        "INSERT INTO segment_submission_parts(session_id,segment_id,part_no,state,paths_json,needs_mask,file_stamp)
+         SELECT ?1,?2,coalesce(max(part_no),0)+1,?3,?4,?5,?6
            FROM segment_submission_parts WHERE session_id=?1
          ON CONFLICT(segment_id) DO NOTHING",
     ).bind(ctx.id()).bind(id).bind(if failed { "failed" } else { "queued" }).bind(paths)
+        .bind(requires_mask).bind(stamp)
         .execute(ctx.pool()).await.change_context(AppError::Unknown)?;
     Ok(())
 }
@@ -184,12 +192,28 @@ async fn prepare(ctx: &Context, part: &Part) -> AppResult<()> {
     let paths = part.paths()?;
     let event = SegmentInfo::new(paths[0].clone(), paths.get(1).cloned(), None, part.part_no as usize - 1);
     let hooks = ctx.live_streamer().segment_processor.as_deref().unwrap_or_default();
+    let (masked, stamp): (bool, String) = sqlx::query_as(
+        "SELECT needs_mask,file_stamp FROM segment_submission_parts WHERE segment_id=?",
+    ).bind(part.segment_id).fetch_one(ctx.pool()).await.change_context(AppError::Unknown)?;
+    if file_stamp(&paths[0])? != stamp || (masked
+        && !crate::server::common::processing::masking::is_unmasked(&paths[0])
+        && !crate::server::common::processing::masking::masking_required(
+            &ctx.config(), &ctx.live_streamer().override_cfg,
+        ) && !crate::server::common::processing::requires_masking(hooks))
+    {
+        state(ctx.pool(), part, "failed").await?;
+        return Err(problem("待处理文件或遮挡配置已变化，保留录像并暂停投稿"));
+    }
     state(ctx.pool(), part, "preparing").await?;
     match prepare_segment(event, hooks, ctx).await {
         Ok(Some(paths)) => {
+            let path = paths.first().ok_or_else(|| problem("分段处理缺少输出文件"))?;
+            verify_path(ctx, part, path).await?;
+            prepare_segment_audio(ctx, path).await?;
+            let stamp = file_stamp(path)?;
             let json = serde_json::to_string(&paths).change_context(AppError::Unknown)?;
-            sqlx::query("UPDATE segment_submission_parts SET paths_json=?,state='ready' WHERE segment_id=?")
-                .bind(json).bind(part.segment_id).execute(ctx.pool()).await
+            sqlx::query("UPDATE segment_submission_parts SET paths_json=?,file_stamp=?,state='ready' WHERE segment_id=?")
+                .bind(json).bind(stamp).bind(part.segment_id).execute(ctx.pool()).await
                 .change_context(AppError::Unknown)?;
         }
         Ok(None) => {
@@ -222,7 +246,13 @@ fn file_stamp(path: &Path) -> AppResult<String> {
     }
     let modified = meta.modified().change_context(AppError::Unknown)?
         .duration_since(std::time::UNIX_EPOCH).change_context(AppError::Unknown)?;
-    Ok(format!("{}:{}", meta.len(), modified.as_nanos()))
+    let stamp = format!("{}:{}", meta.len(), modified.as_nanos());
+    #[cfg(unix)]
+    let stamp = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{stamp}:{}:{}", meta.dev(), meta.ino())
+    };
+    Ok(stamp)
 }
 
 async fn verify_path(ctx: &Context, part: &Part, path: &Path) -> AppResult<()> {
@@ -246,10 +276,21 @@ async fn transfer(ctx: &Context, api: &UploadContext, part: &Part) -> AppResult<
     }
     let paths = part.paths()?;
     verify_path(ctx, part, &paths[0]).await?;
+    let stamp: String = sqlx::query_scalar(
+        "SELECT file_stamp FROM segment_submission_parts WHERE segment_id=?",
+    ).bind(part.segment_id).fetch_one(ctx.pool()).await.change_context(AppError::Unknown)?;
     state(ctx.pool(), part, "uploading").await?;
-    let video = match upload_owned_file(
-        paths[0].clone(), api, upload_retries(ctx.config().max_upload_limit),
-    ).await {
+    let retries = upload_retries(ctx.config().max_upload_limit);
+    let video = match retry_on_network_error(&paths[0], retries, || async {
+        if file_stamp(&paths[0])? != stamp {
+            return Err(problem("待上传的分段文件已变化，停止投稿"));
+        }
+        let video = upload_prepared_file_with_progress(&paths[0], api, |_| true).await?;
+        if file_stamp(&paths[0])? != stamp {
+            return Err(problem("上传过程中分段文件已变化，停止投稿"));
+        }
+        Ok(video)
+    }).await {
         Ok(video) => video,
         Err(e) => {
             state(ctx.pool(), part, "failed").await?;
@@ -257,9 +298,8 @@ async fn transfer(ctx: &Context, api: &UploadContext, part: &Part) -> AppResult<
         }
     };
     let data = serde_json::to_string(&video).change_context(AppError::Unknown)?;
-    let stamp = file_stamp(&paths[0])?;
-    sqlx::query("UPDATE segment_submission_parts SET video_json=?,file_stamp=?,state='uploaded' WHERE segment_id=?")
-        .bind(data).bind(stamp).bind(part.segment_id).execute(ctx.pool()).await
+    sqlx::query("UPDATE segment_submission_parts SET video_json=?,state='uploaded' WHERE segment_id=?")
+        .bind(data).bind(part.segment_id).execute(ctx.pool()).await
         .change_context(AppError::Unknown)?;
     Ok(video)
 }
@@ -324,8 +364,33 @@ async fn acknowledge(pool: &ConnectionPool, session: i64, part: &Part, receipt: 
     tx.commit().await.change_context(AppError::Unknown)
 }
 
+// The archive boundary is separate from file transfer. Tests exercise lost
+// replies and read-after-write reconciliation without accessing a real account.
+trait Archive {
+    fn client(&self) -> &BiliBili;
+    async fn read(&self, aid: u64) -> AppResult<Studio> {
+        self.client().studio_data(&Vid::Aid(aid), None).await.change_context(AppError::Unknown)
+    }
+    async fn find(&self, video: &Video) -> AppResult<Receipt> {
+        recovery::find_first(self.client(), video).await
+    }
+    async fn submit(&self, studio: &Studio, method: Option<&str>) -> AppResult<ResponseData> {
+        submit_to_bilibili(self.client(), studio, method).await
+    }
+    async fn edit(&self, studio: &Studio, method: Option<&str>) -> AppResult<()> {
+        edit_to_bilibili(self.client(), studio, method).await?;
+        Ok(())
+    }
+}
+
+impl Archive for BiliBili {
+    fn client(&self) -> &BiliBili {
+        self
+    }
+}
+
 async fn publish(
-    ctx: &Context, api: &UploadContext, template: &UploadStreamer, part: &Part, video: Video,
+    ctx: &Context, api: &impl Archive, template: &UploadStreamer, part: &Part, video: Video,
 ) -> AppResult<Receipt> {
     let pool = ctx.pool();
     let (aid, bvid, count): (Option<i64>, Option<String>, i64) = sqlx::query_as(
@@ -336,7 +401,6 @@ async fn publish(
     }
     let uncertain = matches!(part.state.as_str(), "submitting" | "unknown");
     let submit_api = ctx.config().submit_api;
-    let bili = &api.bilibili;
     if let Some(aid) = aid {
         let previous: Vec<(String, Option<i64>)> = sqlx::query_as(
             "SELECT json_extract(video_json,'$.filename'),cid FROM segment_submission_parts
@@ -345,8 +409,7 @@ async fn publish(
         if previous.len() as i64 != count {
             return Err(problem("分段投稿历史不完整，停止追加"));
         }
-        let mut studio = bili.studio_data(&Vid::Aid(aid as u64), None)
-            .await.change_context(AppError::Unknown)?;
+        let mut studio = api.read(aid as u64).await?;
         if studio.aid != Some(aid as u64) {
             return Err(problem("远端稿件 ID 不匹配"));
         }
@@ -367,23 +430,23 @@ async fn publish(
         }
         studio.videos.push(video);
         state(pool, part, "submitting").await?;
-        edit_to_bilibili(bili, &studio, submit_api.as_deref()).await?;
+        api.edit(&studio, submit_api.as_deref()).await?;
         return Ok(Receipt { aid, bvid, cid: None });
     }
 
     if uncertain {
         // Lost first response: a title or a coincident publication time is
         // insufficient proof. Match an exact UPOS filename on this account.
-        return recovery::find_first(bili, &video).await;
+        return api.find(&video).await;
     }
     let mut recorder = ctx.recorder(ctx.streamer_info().clone());
     recorder.filename_prefix = template.title.clone();
-    let (studio, cover) = build_live_studio(template, bili, vec![video], &recorder, &ctx.live_cover).await;
+    let (studio, cover) = build_live_studio(template, api.client(), vec![video], &recorder, &ctx.live_cover).await;
     if let Some(task) = TaskObservation::current() {
         task.title(&studio.title);
     }
     state(pool, part, "submitting").await?;
-    let result = submit_to_bilibili(bili, &studio, submit_api.as_deref()).await?;
+    let result = api.submit(&studio, submit_api.as_deref()).await?;
     let aid = i64::try_from(aid_from_submit(&result)?).change_context(AppError::Unknown)?;
     if aid <= 0 || result.code != 0 {
         return Err(problem("首 P 返回的稿件信息无效，已保留录像"));
@@ -394,7 +457,7 @@ async fn publish(
     Ok(Receipt { aid, bvid, cid: None })
 }
 
-async fn clean(ctx: &Context, part: &Part) -> AppResult<()> {
+async fn checked_files(ctx: &Context, part: &Part) -> AppResult<Vec<PathBuf>> {
     let paths = part.paths()?;
     let stamp: String = sqlx::query_scalar(
         "SELECT file_stamp FROM segment_submission_parts WHERE session_id=? AND segment_id=?
@@ -404,6 +467,24 @@ async fn clean(ctx: &Context, part: &Part) -> AppResult<()> {
     if file_stamp(&paths[0])? != stamp {
         return Err(problem("上传后的本地文件已变化，取消清理"));
     }
+    if let Some(danmaku) = paths.get(1) {
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM segments s
+             WHERE s.id=? AND s.danmaku_path=? AND s.danmaku_path<>s.path
+             AND NOT EXISTS(SELECT 1 FROM segments other WHERE other.id<>s.id
+                  AND (other.path=s.danmaku_path OR other.danmaku_path=s.danmaku_path)
+                  AND other.state IN ('recording','finished','pending_delete')))",
+        ).bind(part.segment_id).bind(segment_path(danmaku).to_string_lossy().as_ref())
+            .fetch_one(ctx.pool()).await.change_context(AppError::Unknown)?;
+        if !owned {
+            return Err(problem("弹幕归属已变化，保留本地分段"));
+        }
+    }
+    Ok(paths)
+}
+
+async fn clean(ctx: &Context, part: &Part) -> AppResult<()> {
+    let paths = checked_files(ctx, part).await?;
     let refs = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
     let retention = Retention::after_upload(ctx.pool().clone(), &ctx.config());
     let outcome = crate::server::workbench::retention::remove(&retention, &refs)
@@ -413,12 +494,46 @@ async fn clean(ctx: &Context, part: &Part) -> AppResult<()> {
 }
 
 async fn bind_account(pool: &ConnectionPool, session: i64, mid: u64) -> AppResult<()> {
+    if mid == 0 {
+        return Err(problem("投稿账号无效，保留录像并暂停投稿"));
+    }
     let result = sqlx::query(
         "UPDATE segment_submissions SET account_id=?1 WHERE session_id=?2
          AND (account_id IS NULL OR account_id=?1)",
     ).bind(mid.to_string()).bind(session).execute(pool).await.change_context(AppError::Unknown)?;
-    if mid == 0 || result.rows_affected() != 1 {
+    if result.rows_affected() != 1 {
         return Err(problem("投稿账号已变化或无效，保留录像并暂停投稿"));
+    }
+    Ok(())
+}
+
+async fn submit_uploaded(
+    ctx: &Context, api: &impl Archive, template: &UploadStreamer, part: &Part,
+    video: Video, policy: Policy,
+) -> AppResult<()> {
+    let receipt = match publish(ctx, api, template, part, video).await {
+        Ok(r) => r,
+        Err(error) => {
+            sqlx::query("UPDATE segment_submission_parts SET state='unknown'
+                         WHERE segment_id=? AND state='submitting'")
+                .bind(part.segment_id).execute(ctx.pool()).await.change_context(AppError::Unknown)?;
+            return Err(error);
+        }
+    };
+    acknowledge(ctx.pool(), ctx.id(), part, &receipt).await?;
+    let archive = archive_id(&receipt);
+    info!(session = ctx.id(), part = part.part_no, %archive, "分段投稿已确认");
+    let paths = part.paths()?;
+    if let Some(task) = TaskObservation::current() {
+        task.bvid(&archive);
+        task.phase("processing");
+    }
+    remember_parts(ctx, &archive, std::iter::once((&paths[0], Some(part.part_no)))).await;
+    if policy.early {
+        // An I/O failure must never turn an accepted submission into a retry.
+        if let Err(e) = clean(ctx, part).await {
+            warn!(error=?e, session=ctx.id(), part=part.part_no, "分段已投稿，清理未完成");
+        }
     }
     Ok(())
 }
@@ -445,47 +560,32 @@ async fn drain(
         }
         let api = client.as_ref().expect("initialized");
         let video = transfer(ctx, api, &part).await?;
-        let receipt = match publish(ctx, api, template, &part, video).await {
-            Ok(r) => r,
-            Err(error) => {
-                sqlx::query("UPDATE segment_submission_parts SET state='unknown'
-                             WHERE segment_id=? AND state='submitting'")
-                    .bind(part.segment_id).execute(ctx.pool()).await.change_context(AppError::Unknown)?;
-                return Err(error);
-            }
-        };
-        acknowledge(ctx.pool(), ctx.id(), &part, &receipt).await?;
-        let archive = archive_id(&receipt);
-        info!(session = ctx.id(), part = part.part_no, %archive, "分段投稿已确认");
-        let paths = part.paths()?;
-        if let Some(task) = TaskObservation::current() {
-            task.bvid(&archive);
-            task.phase("processing");
-        }
-        remember_parts(ctx, &archive, std::iter::once((&paths[0], Some(part.part_no)))).await;
-        if policy.early {
-            // An I/O failure must never turn an accepted submission into a retry.
-            if let Err(e) = clean(ctx, &part).await {
-                warn!(error=?e, session=ctx.id(), part=part.part_no, "分段已投稿，清理未完成");
-            }
-        }
+        submit_uploaded(ctx, &api.bilibili, template, &part, video, policy).await?;
     }
     Ok(())
 }
 
 async fn finish(ctx: &Context, policy: Policy) -> AppResult<()> {
     if !policy.early {
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT p.segment_id,p.paths_json FROM segment_submission_parts p
-             JOIN segments s ON s.id=p.segment_id
-             WHERE p.session_id=? AND p.state='confirmed' AND p.cleaned=0
+        let rows: Vec<Part> = sqlx::query_as(
+            "SELECT p.segment_id,p.part_no,p.state,p.paths_json,p.video_json
+             FROM segment_submission_parts p JOIN segments s ON s.id=p.segment_id
+             WHERE p.session_id=? AND p.state='confirmed' AND p.cleaned=0 AND p.handled=0
                AND s.state='finished' ORDER BY p.part_no",
         ).bind(ctx.id()).fetch_all(ctx.pool()).await.change_context(AppError::Unknown)?;
         let mut paths = Vec::new();
-        for (_, json) in rows {
-            paths.extend(serde_json::from_str::<Vec<PathBuf>>(&json).change_context(AppError::Unknown)?);
+        for part in &rows {
+            paths.extend(checked_files(ctx, part).await?);
         }
-        execute_postprocessor(paths, ctx).await?;
+        if let Some(last) = rows.last() {
+            // Claim before invoking a potentially non-idempotent command. A
+            // reconnect must not send a webhook or move these files again.
+            sqlx::query("UPDATE segment_submission_parts SET handled=1
+                         WHERE session_id=? AND part_no<=? AND state='confirmed'")
+                .bind(ctx.id()).bind(last.part_no).execute(ctx.pool()).await
+                .change_context(AppError::Unknown)?;
+            execute_postprocessor(paths, ctx).await?;
+        }
     }
     sqlx::query("UPDATE segment_submissions SET finished=1,updated_at=? WHERE session_id=?
                  AND NOT EXISTS(SELECT 1 FROM segment_submission_parts WHERE session_id=? AND state!='confirmed')")

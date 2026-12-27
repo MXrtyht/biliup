@@ -252,7 +252,7 @@ const Global: React.FC<Props> = ({ disabled }) => {
               录像所在磁盘的可用空间低于这个值时，每分钟检查一次，按「没被剪辑台引用的最旧录像 → 被引用的最旧录像」
               逐个删除，直到回到这个值以上。正在录的分段不删；只删剪辑台记录过的录像（本版本之后录制的），其它文件不碰。
               <br />
-              <strong>会删掉还没投稿的录像</strong>，只作磁盘写满前的兜底。留空表示不启用（默认）。按 1024 进制换算。
+              <strong>普通模式下可能删除尚未投稿的录像</strong>。分段投稿模式会保护尚未确认的分段，磁盘仍可能写满。留空表示不启用（默认）。按 1024 进制换算。
             </div>
           }
           fieldStyle={{
@@ -463,7 +463,7 @@ const Global: React.FC<Props> = ({ disabled }) => {
         <Form.Switch
           field="segment_submit"
           label="分段投稿（segment_submit）"
-          disabled={isSyncDownloader}
+          disabled={disabled || isSyncDownloader}
           extraText={isSyncDownloader
             ? '当前使用流式上传下载器，分段投稿不生效。'
             : '下一场录制起，首段完成后立即投稿，后续分段按顺序追加到同一稿件。支持在直播间的上传节点单独设置。需要整场下载后处理的直播间仍统一投稿。'}

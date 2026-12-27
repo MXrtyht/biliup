@@ -111,7 +111,7 @@ jobs:
       IMAGE_NAME: ${{ needs.test.outputs.image }}
     name: Build for ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    if: github.event_name == 'push' && github.ref != 'refs/heads/feat/segment-submit-1.5.1'
+    if: github.event_name == 'push'
     permissions:
       contents: read
       packages: write
@@ -157,7 +157,7 @@ jobs:
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Smoke test the exact platform digest
-        if: github.ref == 'refs/heads/fix/live-cover-1.5.1'
+        if: github.ref == 'refs/heads/fix/live-cover-1.5.1' || github.ref == 'refs/heads/feat/segment-submit-1.5.1'
         env:
           DIGEST: ${{ steps.build-and-push.outputs.digest }}
         run: |
@@ -202,7 +202,7 @@ jobs:
     env:
       IMAGE_NAME: ${{ needs.test.outputs.image }}
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref != 'refs/heads/feat/segment-submit-1.5.1'
+    if: github.event_name == 'push'
     permissions:
       packages: write
 
@@ -231,8 +231,9 @@ jobs:
           images: ${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=1.5.1-live-cover,enable=${{ github.ref == 'refs/heads/fix/live-cover-1.5.1' }}
-            type=sha,format=long,enable=${{ github.ref == 'refs/heads/fix/live-cover-1.5.1' }}
-            type=ref,event=branch,enable=${{ github.ref != 'refs/heads/fix/live-cover-1.5.1' }}
+            type=raw,value=1.5.1-segment-submit,enable=${{ github.ref == 'refs/heads/feat/segment-submit-1.5.1' }}
+            type=sha,format=long,enable=${{ github.ref == 'refs/heads/fix/live-cover-1.5.1' || github.ref == 'refs/heads/feat/segment-submit-1.5.1' }}
+            type=ref,event=branch,enable=${{ github.ref != 'refs/heads/fix/live-cover-1.5.1' && github.ref != 'refs/heads/feat/segment-submit-1.5.1' }}
             type=ref,event=tag
 
       - name: Create manifest list and push

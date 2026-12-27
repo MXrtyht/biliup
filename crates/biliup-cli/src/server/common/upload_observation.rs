@@ -226,6 +226,7 @@ impl Summary {
             ("queued", _) => self.queued += n,
             ("retrying", _) | ("running", "waiting_slot" | "waiting_segment") => self.waiting += n,
             ("running", "uploading") => self.uploading += n,
+            ("running", "segment_blocked") => self.attention += n,
             ("running" | "submitting", _) => self.working += n,
             ("partial" | "failed" | "unknown" | "interrupted" | "paused", _) => self.attention += n,
             _ => (),

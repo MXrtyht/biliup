@@ -26,6 +26,8 @@ CREATE TABLE segment_submission_parts (
     file_stamp    TEXT,
     cid           INTEGER,
     cleaned       INTEGER NOT NULL DEFAULT 0,
+    handled       INTEGER NOT NULL DEFAULT 0,
+    needs_mask    INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, part_no),
     UNIQUE (segment_id)
 );
